@@ -1,0 +1,275 @@
+# -*- coding: utf-8 -*-
+
+# Creator notes: 
+# Some ideas were taken from: https://github.com/drego85/meioc/tree/master, https://github.com/AleksanderIkleiw/Email-Gateway, https://github.com/Fourat4AT/email-spam-gateway
+
+import re
+import base64
+from email import policy
+from email.parser import BytesParser
+# import tldextract # For URL analysis later on, for the moment unused. 
+
+eml_file = "sample.eml"
+ipv4_pattern = "\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+grab_ipv4 = re.compile(ipv4_pattern)
+dmarc_pattern = "dmarc=(fail|pass)"
+grab_dmarc = re.compile(dmarc_pattern)
+base64encoding_pattern = "(base64)\n\n((.|\n)*==)$" # This pattern works okay, but it is really ugly process wise, the original was "base64\n\n((.|\n)*==)$"
+grab_base64 = re.compile(base64encoding_pattern)
+
+
+# Auxiliary stuff
+
+with open(eml_file, 'rb') as fp:
+    msg = BytesParser(policy=policy.default).parse(fp)
+
+# These are our "data points". Take it as a "schema" of sorts to build our detections upon.   
+
+email_message_id = msg['Message-Id']
+email_to = msg['to']
+email_from = msg['from']
+email_cc = msg['Cc']
+email_bcc = msg['Bcc']
+email_subject = msg['Subject']
+email_importance = msg['Subject']
+email_priority = msg['Priority']
+email_priority_header = msg['X-Priority']
+email_sender_ip = ""
+email_dmarc_results = ""
+email_delivered_to = msg['Delivered-To']
+email_return_path = msg['Return-Path']
+email_envelope_to = msg['Envelope-to']
+email_user_agent = msg['User-Agent']
+email_x_mailer = msg['X-Mailer']
+email_authentication_results = msg['Authentication-Results']
+email_url_list = []
+
+origin = msg['Received'] # [87.106.120[.]96]), defanged. 
+origin.replace("[", "").replace("]", "") # Becomes 87.106.120[.]96, defanged. 
+origin_results = re.search(grab_ipv4, origin)
+if origin_results:
+    # debug
+    # print(f"Sender IP: {origin_results.group()}") # Note, this doesn't include revision of private IP-range nor other data ingestion cleanups that might be needed.  
+    email_sender_ip = origin_results.group()
+
+dmarc = msg['Authentication-Results']
+dmarc_results = re.search(grab_dmarc, dmarc)
+if dmarc_results:
+    # debug
+    # print(f"DMARC status: {dmarc_results.group()}")
+    email_dmarc_results = dmarc_results.group()
+
+for part in msg.walk(): # https://docs.python.org/3/library/email.message.html 
+    # debug    
+    # print(part.get_content_type())
+    if part.get_content_type() == "text/html": # Only grab the contents of the body E-Mail itself
+        try:
+            # Grab the message as a pure string, then only pattern match the base64 portion to decode it. 
+            string_content = part.as_string(True)
+            encoded_contents = re.search(grab_base64, string_content)
+            results = encoded_contents.group(2)
+            decoded_content = base64.b64decode(results)
+            
+            # Detection Scenario 1
+            # Does the Body of the E-Mail has any unusual words that are commonly repeated among SPAM? (Sentiment analysis and linguistic correlation) The idea is quite old, See: https://www.arxiv.org/pdf/2509.04700 and Schaffer, Deborah. (2012). “The Language of Scam Spams: Linguistic Features of ‘Nigerian Fraud’ E-mails.”. Etc.; a review of general semantics. 69. 157-79. A testing dataset: https://www.kaggle.com/datasets/balaka18/email-spam-classification-dataset-csv/data 
+            # Data points: Decoded Contents of the "Body" of the message. 
+            # Pros: Creative way of detecting LLMs and users attempting to impersonate organizations. Attackers usually don't know the absolute minuteae of the organization communicational quirks. 
+            # Cons: Doing this for every single language might require herculean effort. Machine Learning would be a must. 
+            
+            # WIP 
+            # subject_pattern_masquerade = "(AFIP)|(fiscal)|(clave)"
+            # grab_words = re.compile(subject_pattern_masquerade, re.IGNORECASE)
+            # masquerade_words_results = re.search(grab_words, decoded_content)
+            # subject_finance = ""
+            # subject_keyword = ""
+
+
+
+            # Detection Scenario 3
+            # Simple pattern matching of contained URLs within the body of the message against a repository of known malicious/spamming TLDs, based on: https://www.spamhaus.org/reputation-statistics/ - https://unit42.paloaltonetworks.com/top-level-domains-cybercrime/, https://www.stationx.net/malware-statistics/
+            # Data points: URL List
+            # Pros: Nothing fancy, just ReGEX your way up. 
+            # Cons: Again, this will surely be slow. It also depends on your CTI and, so watch out for many FPs.  
+
+
+            # Debug
+            # print("------------------------------")
+            # print(decoded_content)
+            # print("------------------------------")
+            # print(decoded_content)
+            # print(f"Decoded contents: {decoded_contents.group()}")
+            # print('Decoded results debug', decoded_contents)
+        except:
+            print("I have failed to walk the message body. ")
+            
+    
+# Detection "Engine": 
+# Detection Scenario 0
+# Does the subject have any interesting/enticing words that are commonly used in SPAM/Phishing?
+# Data points: Subject -> Financial, Prizes, GiveAways, etc
+# Pros: Interesting to start mapping attacks to certain clients / institutions
+# Cons: Virtually useless on massive companies that provide all services, plus handling a million "tags" might be a chore. 
+
+subject_pattern_finance = "(AFIP|multa|ARBA)"
+grab_subject = re.compile(subject_pattern_finance, re.IGNORECASE)
+subject_classification_results = re.search(grab_subject, email_subject)
+subject_finance = ""
+subject_keyword = ""
+
+if subject_classification_results:
+    # debug
+    # print(f"Subject classification {subject_classification_results.group()}")
+    subject_finance = True
+    subject_keyword = subject_classification_results.group()
+    
+# Detection Scenario 2
+# Simple IPv4/IPv6 pattern matching against a list of known malicious actors. 
+# Data points: Sender IP
+# Pros: Simple, effective. Nothing like matching numbers and letters. 
+# Cons: You depend on your CTI provider and the quality of the data ingested. Also might be absurdly slow on scale, you might need to leverage individual ASN reputation. 
+    
+malicious_ip_pattern = "87.106.120.96"
+grab_ip = re.compile(malicious_ip_pattern)
+ip_analysis_results = re.search(grab_ip, email_sender_ip)
+malicious_ip_detected = ""
+malicious_ip_matched = ""
+
+if subject_classification_results:
+    # debug
+    # print(f"IP analysis: {ip_analysis_results.group()}")
+    malicious_ip_detected = True
+    malicious_ip_matched = ip_analysis_results.group()
+
+
+    # Some interesting documentation to read: 
+    # https://www.proofpoint.com/uk/blog/email-and-cloud-threats/misclassified-emails-malicious-suspicious-safe
+    # https://help.proofpoint.com/Proofpoint_Essentials/Email_Security/Administrator_Topics/110_logs/Mail_Classification_Terms_and_Definitions
+    
+    # Extracts each URL identified in the e-mail in text/plain format, grabbed the concept and idea from https://github.com/drego85/meioc/tree/master, all credit to the original creator :) 
+        #if part.get_content_type() == "text/plain":
+            # Regex is based on what Diego Perini shared:
+            # https://gist.github.com/dperini/729294
+        # url_regex = r'(?:(?:(?:https?|ftp):)?\/\/)(?:\S+(?::\S*)?@)?(?:(?!(?:10|127)(?:\.\d{1,3}){3})(?!(?:169\.254|192\.168)(?:\.\d{1,3}){2})(?!172\.(?:1[6-9]|2\d|3[0-1])(?:\.\d{1,3}){2})(?:[1-9]\d?|1\d\d|2[01]\d|22[0-3])(?:\.(?:1?\d{1,2}|2[0-4]\d|25[0-5])){2}(?:\.(?:[1-9]\d?|1\d\d|2[0-4]\d|25[0-4]))|(?:(?:[a-z0-9\u00a1-\uffff][a-z0-9\u00a1-\uffff_-]{0,62})?[a-z0-9\u00a1-\uffff]\.)+(?:[a-z\u00a1-\uffff]{2,}\.?))(?::\d{2,5})?(?:[/?#][^\s>]*)?'
+        # url_list.extend(re.findall(url_regex, decoded_content, re.UNICODE | re.IGNORECASE | re.MULTILINE))
+            
+# Detection scenario results 
+
+print("Detection scenario results:")
+print("START ----------------------------------")
+# Escenario 0
+print("Escenario 0")
+print("Subject was related to finance? ", subject_finance) 
+print ("Matched keyword was: ", subject_keyword) 
+# Escenario 1 (WIP)
+# Escenario 2 
+print("Escenario 2")
+print("Was the IP matched to a malicious source? ", malicious_ip_detected) 
+print("Matched IP was: ", malicious_ip_matched) 
+# Escenario 3 (WIP)
+print("END ----------------------------------")
+
+# Email Data points debug. Be aware that some headers might not be present at all in some E-Mails, and there will be quite some edge use cases that are not reflected here. 
+
+print("E-Mail Data Points Debug")
+print("START ----------------------------------")
+print('MessageID:', msg['Message-Id'])
+print('To:', msg['to'])
+print('From:', msg['from'])
+print('Cc:', msg['Cc'])
+print('Bcc:', msg['Bcc'])
+print('Subject:', msg['Subject'])
+print('Importance:', msg['Importance'])
+print('Priority:', msg['Priority'])
+print('X-Priority:', msg['X-Priority'])
+print('Delivered-To:', msg['Delivered-To'])
+print('Return-Path:', msg['Return-Path'])
+print('Envelope-To', msg['Envelope-to'])
+print('User-Agent', msg['User-Agent'])
+print('X-Mailer', msg['X-Mailer'])
+print('Authentication-Results', msg['Authentication-Results']) # I need to parse every single of these in order to acquire the whole chain.  
+print("END ----------------------------------")
+
+# Full REgEX Debug
+
+# print("E-Mail ReGEX Debug")
+# print("START ----------------------------------")
+# print('Sender IP address debug', origin_results)
+# print('DMARC results debug', dmarc_results)
+# print(f"Encoded contents: {encoded_contents.group(2)}")
+# print('URL List', email_url_list)
+# print("END ----------------------------------")
+
+# Some origin info: 
+# 
+# =============================================================================
+# MessageID: <zHncpyuH9=5z2xJCeOQ7TbJyR39IFbLmFp573aJ7@ip87-106-120-96.pbiaas.com>
+# To: somevictim@protonmail.com
+# From: AFIP Revisiones Pendientes 671 <afipconsultas@afip.gob.ar>
+# Cc: None
+# Bcc: None
+# Subject: Multa Registrada en su Documento 959279
+# Importance: High
+# Priority: Urgent
+# X-Priority: 1 (Highest)
+# Received None
+# Sender IP: 87.106.120.96
+# DMARC status: dmarc=fail
+# Delivered-To: somevictim@protonmail.com
+# Return-Path: <afipconsultas@ip87-106-120-96.pbiaas.com>
+# Envelope-To None
+# User-Agent mail (GNU Mailutils 3.14)
+# X-Mailer Outlook/91.8.0
+# Authentication-Results: mail.protonmail.ch; dmarc=fail (p=none dis=none) header.from=afip.gob.ar
+# Authentication-Results: mail.protonmail.ch; spf=none smtp.mailfrom=ip87-106-120-96.pbiaas.com
+# Authentication-Results: mail.protonmail.ch; arc=none smtp.remote-ip=87.106.120.96 Authentication-Results: mail.protonmail.ch; dkim=none
+# multipart/mixed
+# multipart/related
+# text/html
+# ------------------------------
+# b'<html>\n<head>\n  <meta content="text/html; charset=ISO-8859-1"\n http-equiv="content-type">\n  <title>AFIP</title>\n</head>\n<body>\n<table\n style="border: 0px none ; margin: 0px; padding: 0px; width: 780px;"\n border="0" cellpadding="0" cellspacing="0">\n  <tbody>\n    <tr>\n      <td style="text-align: left;">\n      <div style="color: rgb(0, 117, 168);"> <img\n src="https://auth.afip.gob.ar/contribuyente_/resources/frameworkAFIP/v1/img/logo_afip.png"\n alt="Acceso con Clave Fiscal - AFIP" height="59"\n width="171"> </div>\n      </td>\n    </tr>\n  </tbody>\n</table>\n<table\n style="border: 1px solid rgb(12, 44, 103); padding: 15px; margin-top: 10px; background-color: rgb(255, 255, 255); width: 778px; height: 534px;">\n  <tbody>\n    <tr>\n      <td>\n      <h2 style="color: rgb(12, 44, 103);">ARCA |\nNotificaciones electr&oacute;nico Oficial.</h2>\n      </td>\n    </tr>\n    <tr>\n      <td colspan="1" style="color: rgb(12, 44, 103);"\n valign="top ">\n      <p></p>\n      <p>Estimado/a Contribuyente:&nbsp;<strong>somevictim@protonmail.com&nbsp;</strong></p>\n      <p>Le informamos que se ha generado un nuevo documento\nfiscal, resultando en una multa de <strong>$16.113,81</strong>.</p>\n      <p><strong>Fecha de emisi&oacute;n:&nbsp;</strong><strong>01/08/2025</strong></p>\n      <p\n style="background: rgb(0, 117, 168) none repeat scroll 0% 50%; -moz-background-clip: initial; -moz-background-origin: initial; -moz-background-inline-policy: initial; color: rgb(255, 255, 255); font-size: 18px; text-align: center;">FCI7BBOTNXGTEVXXI2ZFD3O5WKWXOR3F</p>\n      <p>Si los datos mencionados no le corresponden, puede\nignorar este mensaje.</p>\n      <p>Muchas gracias por su atenci&oacute;n.</p>\n      <h4 style="color: rgb(12, 44, 103);"><strong><strong>(\nARCA ) - Agencia de Recaudaci&oacute;n y\nControl Aduanero</strong></strong></h4>\n      <table style="margin: 0px; padding: 15px;" width="600">\n        <tbody>\n          <tr>\n            <td>\n            <h2\n style="border: 0px none ; margin: 0px; padding: 0px; font-weight: bold; font-size: 20px; line-height: 28px; color: rgb(12, 44, 103);"><strong>Descargar\nel Informe:</strong><br aria-hidden="true">\n            <a href="https://vmi2733185.contaboserver.net/?_task=mail&_action=get&_mbox=INBOX&_uid=3726&_token=b468d6b1bb44a098d8075134b2df82dee5aff2f0273214efe2cf3541b498f2c1&_part=2.7.8&_embed=1&_mimeclass=image" target="_blank"\n rel="noopener noreferrer" data-auth="NotApplicable"\n title="afip.gob.ar/landing/contribuyente/informe-fiscal...FCI7BBOTNXGTEVXXI2ZFD3O5"\n data-linkindex="0">Ver Documento Fiscal</a></h2>\n            <br>\n            <img data-imagetype="External"\n src="https://i.imgur.com/4aMqb0y.png" style="" width="35">&nbsp;\n&nbsp; &nbsp; &nbsp; &nbsp; Versi&oacute;n impresa\ndisponible para descargar, consultar.<br>\n            <br>\n            <p\n style="border: 0px none ; margin: 0px 0px 8px; padding: 0px; font-size: 12px; line-height: 18px; color: rgb(112, 112, 112); text-align: left;"><strong></strong></p>\n            <p\n style="border: 0px none ; margin: 0px 0px 8px; padding: 0px; font-size: 12px; line-height: 18px; color: rgb(112, 112, 112); text-align: left;"><strong>Administraci&oacute;n\nFederal de Ingresos P&uacute;blicos</strong></p>\n            <p\n style="border: 0px none ; margin: 0px 0px 8px; padding: 0px; font-size: 12px; line-height: 18px; color: rgb(112, 112, 112); text-align: left;"><small>La\ndirecci&oacute;n de env&iacute;o de este correo no se encuentra\nhabilitada para\nrecibir mensajes. Si Ud. tiene alguna duda, consulta o reclamo puede\nhac&eacute;rnoslo llegar por cualquiera de los medios disponibles\nen&nbsp;</small></p>\n            </td>\n          </tr>\n        </tbody>\n      </table>\n      </td>\n    </tr>\n  </tbody>\n</table>\n<br>\n</body>\n</html>'
+# ------------------------------
+#
+# =============================================================================
+
+# Output: 
+
+# Detection scenario results:
+# START ----------------------------------
+# Escenario 0
+# Subject was related to finance?  True
+# Matched keyword was:  Multa
+# Escenario 2
+# Was the IP matched to a malicious source?  True
+# Matched IP was:  87.106.120.96
+# END ----------------------------------
+# E-Mail Data Points Debug
+# START ----------------------------------
+# MessageID: <zHncpyuH9=5z2xJCeOQ7TbJyR39IFbLmFp573aJ7@ip87-106-120-96.pbiaas.com>
+# To: somevictim@protonmail.com
+# From: AFIP Revisiones Pendientes 671 <afipconsultas@afip.gob.ar>
+# Cc: None
+# Bcc: None
+# Subject: Multa Registrada en su Documento 959279
+# Importance: High
+# Priority: Urgent
+# X-Priority: 1 (Highest)
+# Delivered-To: somevictim@protonmail.com
+# Return-Path: <afipconsultas@ip87-106-120-96.pbiaas.com>
+# Envelope-To None
+# User-Agent mail (GNU Mailutils 3.14)
+# X-Mailer Outlook/91.8.0
+# Authentication-Results mail.protonmail.ch; dmarc=fail (p=none dis=none) header.from=afip.gob.ar
+# END ----------------------------------
+# E-Mail ReGEX Debug
+# START ----------------------------------
+# END ----------------------------------
+
+# Note: 25-Sep-2025 - Multipart messages are not really supported at the moment, but they should be. 
+# def extract_email_body(msg):
+#    if msg.is_multipart():
+#        for part in msg.walk():
+#            content_type = part.get_content_type()
+#            if content_type == "text/plain":
+#                return part.get_payload(decode=True).decode()
+#    else:
+#        return msg.get_payload(decode=True).decode()…
